@@ -59,6 +59,7 @@ export const FloatingChatbot: React.FC<FloatingChatbotProps> = ({
   const [isTyping, setIsTyping] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
+  const [voiceRate, setVoiceRate] = useState(0.9);
   const [autoSpeak, setAutoSpeak] = useState(true);
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const [voiceError, setVoiceError] = useState('');
@@ -104,6 +105,10 @@ export const FloatingChatbot: React.FC<FloatingChatbotProps> = ({
     setVoiceError('');
     setSpeakingMsgId(msgId);
 
+    const rate = lang === 'en' ? 1 : voiceRate;
+    const spoken = lang === 'en' ? text : text.normalize('NFC')
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+      .replace(/[*#_`~]/g, '').replace(/\n+/g, ' ').trim();
     const controller = new AbortController();
     playback.current = controller;
     const { signal } = controller;
@@ -121,7 +126,7 @@ export const FloatingChatbot: React.FC<FloatingChatbotProps> = ({
         const res = await fetch('/api/voice/tts', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text, language: lang }),
+          body: JSON.stringify({ text: spoken, language: lang }),
           signal
         });
         const data = await res.json();
@@ -131,6 +136,8 @@ export const FloatingChatbot: React.FC<FloatingChatbotProps> = ({
           return;
         }
         const audio = new Audio(`data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`);
+        audio.preservesPitch = true;
+        audio.playbackRate = rate;
         activeAudioRef.current = audio;
         audio.onended = () => finish();
         audio.onerror = () => finish('Audio playback failed on this device.');
@@ -142,12 +149,31 @@ export const FloatingChatbot: React.FC<FloatingChatbotProps> = ({
       }
     };
 
-    // Prefer an installed voice in the selected language, including Indian English.
+    // Some browsers populate their voice list asynchronously.
     const synth = window.speechSynthesis;
-    const voices = synth?.getVoices().filter(v => v.localService && v.lang.toLowerCase().split(/[-_]/)[0] === lang);
-    const voice = voices?.find(v => /[-_]in$/i.test(v.lang)) ?? voices?.[0];
+    if (lang !== 'en' && synth && !synth.getVoices().length) {
+      await new Promise<void>(resolve => {
+        const done = () => {
+          clearTimeout(timer);
+          synth.removeEventListener('voiceschanged', done);
+          resolve();
+        };
+        const timer = setTimeout(done, 350);
+        synth.addEventListener('voiceschanged', done, { once: true });
+      });
+    }
+    if (signal.aborted) return;
+    const voices = synth?.getVoices().filter(v =>
+      (lang !== 'en' || v.localService) && v.lang.toLowerCase().split(/[-_]/)[0] === lang
+    ) ?? [];
+    const score = (v: SpeechSynthesisVoice) =>
+      (/[-_]in$/i.test(v.lang) ? 8 : 0) +
+      (lang !== 'en' && /natural|neural|premium|enhanced/i.test(v.name) ? 4 : 0) +
+      (lang !== 'en' && !v.localService ? 2 : 0);
+    const voice = voices.sort((a, b) => score(b) - score(a))[0];
     if (voice && window.SpeechSynthesisUtterance) {
-      const speech = new SpeechSynthesisUtterance(text.replace(/[*#_`~]/g, ''));
+      const speech = new SpeechSynthesisUtterance(spoken.replace(/[*#_`~]/g, ''));
+      speech.rate = rate;
       speech.voice = voice;
       speech.lang = voice.lang;
       speech.onend = () => finish();
@@ -359,6 +385,20 @@ export const FloatingChatbot: React.FC<FloatingChatbotProps> = ({
               </div>
 
               <div className="flex items-center gap-1 shrink-0">
+                {language !== 'en' && (
+                  <select
+                    aria-label="Voice speed"
+                    title="Voice speed"
+                    value={voiceRate}
+                    onChange={event => {
+                      stopSpeaking();
+                      setVoiceRate(Number(event.target.value));
+                    }}
+                    className="rounded-md bg-emerald-800 px-1 py-1 text-xs text-white"
+                  >
+                    {[0.75, 0.9, 1].map(speed => <option key={speed} value={speed}>{speed}×</option>)}
+                  </select>
+                )}
                 <button
                   type="button"
                   onClick={() => {

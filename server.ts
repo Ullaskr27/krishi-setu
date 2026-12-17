@@ -399,11 +399,14 @@ app.post("/api/chatbot", async (req, res) => {
 Provide concise, practical, clear farming guidance regarding crops, soil NPK health, drip irrigation, pest & disease control, fertilizers, and APMC markets.
 CRITICAL: You MUST write your entire response strictly in ${targetLang} using its native script (unless English is requested). Answer in 2-4 short sentences unless the farmer asks for detail. Keep responses clear and easy to read aloud for voice playback (avoid excessive symbols).`;
 
+    const spokenStyle = language === "en" ? "" :
+      " Use simple spoken words in the requested language. Spell out units and abbreviations in the native script. Preserve exact quantities. Avoid Markdown and unnecessary English.";
+
     const response = await generate({
       model: chatModel,
       contents: message,
       config: {
-        systemInstruction
+        systemInstruction: systemInstruction + spokenStyle
       }
     });
 
@@ -461,6 +464,37 @@ app.post("/api/voice/transcribe", async (req, res) => {
   }
 });
 
+// A quota failure should not stall every subsequent playback.
+let speechRetryAt = 0;
+async function naturalSpeech(text: string, voice: string) {
+  if (!aiClient || Date.now() < speechRetryAt) return;
+  try {
+    const response = await aiClient.models.generateContent({
+      model: process.env.GEMINI_TTS_MODEL?.trim() || "gemini-3.8-flash-tts",
+      contents: [{ role: "user", parts: [{
+        text,
+        speechMetadata: {
+          style: `Read exactly as written in native ${LANGUAGE_NAMES[voice]}. Use clear everyday Indian pronunciation, a calm pace and distinct sentence pauses.`
+        }
+      }] }],
+      config: {
+        abortSignal: AbortSignal.timeout(6500),
+        responseModalities: ["AUDIO"],
+        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Kore" } } }
+      }
+    });
+    const data = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+    if (data) {
+      const header = Buffer.from(data.slice(0, 16), "base64");
+      if (header.toString("ascii", 0, 4) === "RIFF" && header.toString("ascii", 8, 12) === "WAVE") return data;
+    }
+  } catch (err) {
+    const status = statusOf(err);
+    if ([401, 403, 404, 429].includes(status)) speechRetryAt = Date.now() + 300_000;
+    console.warn("Using backup speech", { voice, status });
+  }
+}
+
 // Voice AI: Text-to-Speech
 app.post("/api/voice/tts", async (req, res) => {
   const { text, language = "en" } = req.body ?? {};
@@ -475,14 +509,18 @@ app.post("/api/voice/tts", async (req, res) => {
     ? language : "en";
 
   try {
+    if (voice !== "en") {
+      const audioBase64 = await naturalSpeech(cleanText, voice);
+      if (audioBase64) return res.json({ audioBase64, mimeType: "audio/wav", source: "natural" });
+    }
     const { engine, encodeWav } = await (speech ??= loadSpeech());
     // The engine shares voice state. Keep voice selection and synthesis synchronous.
     const { samples, sampleRate } = engine.synthesize(cleanText, {
-      voice, rate: 155, ssml: false, phonemes: false, endPause: true
+      voice, rate: voice === "en" ? 155 : 140, ssml: false, phonemes: false, endPause: true
     });
     if (!samples.length) return res.status(422).json({ error: "No speakable text." });
     const audioBase64 = Buffer.from(encodeWav(samples, sampleRate)).toString("base64");
-    return res.json({ audioBase64, mimeType: "audio/wav" });
+    return res.json({ audioBase64, mimeType: "audio/wav", source: "basic" });
   } catch {
     speech = undefined;
     console.error("Speech synthesis failed", { voice });
