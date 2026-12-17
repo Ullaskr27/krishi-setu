@@ -66,6 +66,7 @@ export const FloatingChatbot: React.FC<FloatingChatbotProps> = ({
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
+  const playback = useRef<AbortController | null>(null);
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
 
   useEffect(() => {
@@ -77,6 +78,7 @@ export const FloatingChatbot: React.FC<FloatingChatbotProps> = ({
   // Stop audio playback on unmount
   useEffect(() => {
     return () => {
+      playback.current?.abort();
       if (activeAudioRef.current) {
         activeAudioRef.current.pause();
         activeAudioRef.current = null;
@@ -88,6 +90,8 @@ export const FloatingChatbot: React.FC<FloatingChatbotProps> = ({
   }, []);
 
   const stopSpeaking = () => {
+    playback.current?.abort();
+    playback.current = null;
     if (activeAudioRef.current) {
       activeAudioRef.current.pause();
       activeAudioRef.current = null;
@@ -100,28 +104,56 @@ export const FloatingChatbot: React.FC<FloatingChatbotProps> = ({
     setVoiceError('');
     setSpeakingMsgId(msgId);
 
-    try {
-      const res = await fetch('/api/voice/tts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, language: lang })
-      });
-      const data = await res.json();
-      if (!res.ok || !data.audioBase64) {
-        throw new Error(data.error || 'Voice playback failed.');
-      }
-
-      const audio = new Audio(`data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`);
-      activeAudioRef.current = audio;
-      audio.onended = () => setSpeakingMsgId(null);
-      audio.onerror = () => {
-        setSpeakingMsgId(null);
-        setVoiceError('Audio playback failed on this device.');
-      };
-      await audio.play();
-    } catch (err) {
+    const controller = new AbortController();
+    playback.current = controller;
+    const { signal } = controller;
+    const finish = (error = '') => {
+      if (signal.aborted) return;
+      playback.current = null;
+      activeAudioRef.current = null;
       setSpeakingMsgId(null);
-      setVoiceError(err instanceof Error ? err.message : 'Unable to generate voice reply.');
+      setVoiceError(error);
+    };
+
+    const cloudVoice = async () => {
+      if (signal.aborted) return;
+      try {
+        const res = await fetch('/api/voice/tts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text, language: lang }),
+          signal
+        });
+        const data = await res.json();
+        if (signal.aborted) return;
+        if (!res.ok || !data.audioBase64) {
+          finish('Voice unavailable. You can still read the reply above.');
+          return;
+        }
+        const audio = new Audio(`data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`);
+        activeAudioRef.current = audio;
+        audio.onended = () => finish();
+        audio.onerror = () => finish('Audio playback failed on this device.');
+        await audio.play();
+      } catch {
+        finish('Voice unavailable. You can still read the reply above.');
+      }
+    };
+
+    // Prefer an installed voice in the selected language, including Indian English.
+    const synth = window.speechSynthesis;
+    const voices = synth?.getVoices().filter(v => v.localService && v.lang.toLowerCase().split(/[-_]/)[0] === lang);
+    const voice = voices?.find(v => /[-_]in$/i.test(v.lang)) ?? voices?.[0];
+    if (voice && window.SpeechSynthesisUtterance) {
+      const speech = new SpeechSynthesisUtterance(text.replace(/[*#_`~]/g, ''));
+      speech.voice = voice;
+      speech.lang = voice.lang;
+      speech.onend = () => finish();
+      speech.onerror = () => void cloudVoice();
+      signal.addEventListener('abort', () => synth.cancel(), { once: true });
+      synth.speak(speech);
+    } else {
+      await cloudVoice();
     }
   };
 
@@ -129,6 +161,7 @@ export const FloatingChatbot: React.FC<FloatingChatbotProps> = ({
     const query = (textToSend ?? input).trim();
     if (!query || isTyping) return;
 
+    stopSpeaking();
     setVoiceError('');
     const userMsg: ChatMessage = {
       id: `usr-${Date.now()}`,
@@ -178,7 +211,6 @@ export const FloatingChatbot: React.FC<FloatingChatbotProps> = ({
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to reach AI Krishi Mitra.';
-      setVoiceError(msg);
       setMessages((prev) => [
         ...prev,
         {
