@@ -16,10 +16,10 @@ const apiKey = [process.env.GEMINI_API_KEY, process.env.GOOGLE_API_KEY]
   .find(value => value && !/^your_gemini_api_key/i.test(value));
 const aiClient = apiKey ? new GoogleGenAI({
   apiKey,
-  httpOptions: { apiVersion: "v1beta", timeout: 30000, retryOptions: { attempts: 1 } }
+  httpOptions: { apiVersion: "v1beta", timeout: 12000, retryOptions: { attempts: 1 } }
 }) : null;
 
-const flashModel = "gemini-3.8-flash";
+const flashModel = "gemini-3.5-flash-lite";
 const chatModel = process.env.GEMINI_MODEL?.trim() || flashModel;
 const audioModel = process.env.GEMINI_AUDIO_MODEL?.trim() || chatModel;
 const ttsModel = process.env.GEMINI_TTS_MODEL?.trim() || "gemini-3.8-flash-lite-tts";
@@ -31,24 +31,40 @@ function statusOf(err: unknown) {
 // Retry only unavailable models. Never repeat quota or authentication failures.
 async function generate(request: Parameters<GoogleGenAI["models"]["generateContent"]>[0]) {
   if (!aiClient) throw new Error("Missing Gemini key");
-  try {
-    return await aiClient.models.generateContent(request);
-  } catch (err) {
-    const status = statusOf(err);
-    if (status !== 404 && status !== 503) throw err;
-
-    const fallback = request.model === flashModel ? "gemini-4-hydrogen" : flashModel;
-    console.warn("Gemini switching models", { model: request.model, status, fallback });
-    if (status === 503) {
-      await new Promise(resolve => setTimeout(resolve, 500 + Math.random() * 500));
+  const fallback = request.model === flashModel ? "gemini-3.1-flash-lite" : flashModel;
+  const run = async (model: string, timeout: number) => {
+    const started = Date.now();
+    const signal = AbortSignal.timeout(timeout);
+    try {
+      const response = await aiClient.models.generateContent({
+        ...request, model,
+        config: { ...request.config, abortSignal: signal }
+      });
+      console.info("Gemini response", { model, ms: Date.now() - started });
+      return response;
+    } catch (err) {
+      const timedOut = signal.aborted || (err instanceof Error && /timeout|timed out|aborted/i.test(err.message));
+      const status = timedOut ? 504 : statusOf(err);
+      console.warn("Gemini attempt failed", { model, status, ms: Date.now() - started });
+      if (timedOut) throw Object.assign(new Error("Gemini timeout"), { status });
+      throw err;
     }
-    return aiClient.models.generateContent({ ...request, model: fallback });
+  };
+
+  try {
+    return await run(request.model, 8000);
+  } catch (err) {
+    if (![404, 502, 503, 504].includes(statusOf(err))) throw err;
+    return run(fallback, 12000);
   }
 }
 
 function assistantError(res: express.Response, err: unknown, model: string) {
   const status = statusOf(err);
   console.error("Gemini request failed", { primaryModel: model, status });
+  if (status === 504) {
+    return res.status(504).json({ error: "The AI took too long to respond. Please try again." });
+  }
   if (status === 503) {
     return res.status(503).json({ error: "Gemini is temporarily unavailable. Please try again in a minute." });
   }
@@ -376,7 +392,7 @@ app.post("/api/chatbot", async (req, res) => {
   try {
     const systemInstruction = `You are 'AI Krishi Mitra', an expert agricultural scientist and practical farmer advisor in India.
 Provide concise, practical, clear farming guidance regarding crops, soil NPK health, drip irrigation, pest & disease control, fertilizers, and APMC markets.
-CRITICAL: You MUST write your entire response strictly in ${targetLang} using its native script (unless English is requested). Keep responses clear and easy to read aloud for voice playback (avoid excessive symbols).`;
+CRITICAL: You MUST write your entire response strictly in ${targetLang} using its native script (unless English is requested). Answer in 2-4 short sentences unless the farmer asks for detail. Keep responses clear and easy to read aloud for voice playback (avoid excessive symbols).`;
 
     const response = await generate({
       model: chatModel,
