@@ -60,7 +60,7 @@ export const FloatingChatbot: React.FC<FloatingChatbotProps> = ({
   const [isRecording, setIsRecording] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [preferServer, setPreferServer] = useState(false);
-  const [voiceRate, setVoiceRate] = useState(0.9);
+  const [voiceRate, setVoiceRate] = useState(1);
   const [autoSpeak, setAutoSpeak] = useState(true);
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const [voiceError, setVoiceError] = useState('');
@@ -68,6 +68,7 @@ export const FloatingChatbot: React.FC<FloatingChatbotProps> = ({
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
+  const replay = useRef<{ key: string; audio: Blob } | null>(null);
   const playback = useRef<AbortController | null>(null);
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
 
@@ -124,26 +125,47 @@ export const FloatingChatbot: React.FC<FloatingChatbotProps> = ({
     const serverVoice = async () => {
       if (signal.aborted) return;
       try {
-        const res = await fetch('/api/voice/tts', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text: spoken, language: lang }),
-          signal
-        });
-        const data = await res.json();
-        if (signal.aborted) return;
-        if (!res.ok || !data.audioBase64) {
-          finish('Voice unavailable. You can still read the reply above.');
-          return;
+        const key = JSON.stringify([lang, spoken]);
+        let clip = replay.current?.key === key ? replay.current.audio : null;
+        let basic = false;
+        if (!clip) {
+          const res = await fetch('/api/voice/tts', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'audio/wav' },
+            body: JSON.stringify({ text: spoken, language: lang }),
+            signal
+          });
+          if (!res.ok) {
+            finish('Voice unavailable. You can still read the reply above.');
+            return;
+          }
+          basic = lang !== 'en' && res.headers.get('X-Voice-Source') === 'basic';
+          clip = await res.blob();
+          if (signal.aborted) return;
+          if (!basic) replay.current = { key, audio: clip };
         }
-        const audio = new Audio(`data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`);
+        const url = URL.createObjectURL(clip);
+        const release = () => URL.revokeObjectURL(url);
+        signal.addEventListener('abort', release, { once: true });
+        const audio = new Audio(url);
+        audio.volume = 1;
         audio.preservesPitch = true;
         audio.playbackRate = rate;
         activeAudioRef.current = audio;
-        const basic = lang !== 'en' && data.source === 'basic';
-        audio.onended = () => finish(basic ? 'Basic voice used. For a clearer voice, try the speaker again in a minute.' : '');
-        audio.onerror = () => finish('Audio playback failed on this device.');
-        await audio.play();
+        audio.onended = () => {
+          release();
+          finish(basic ? 'Basic voice used. Try Auto voice or replay in a minute.' : '');
+        };
+        audio.onerror = () => {
+          release();
+          finish('Audio playback failed on this device.');
+        };
+        try {
+          await audio.play();
+        } catch (err) {
+          release();
+          throw err;
+        }
       } catch (err) {
         finish(err instanceof Error && err.name === 'NotAllowedError'
           ? 'Your browser blocked playback. Allow sound for this site and tap the speaker.'
@@ -153,7 +175,7 @@ export const FloatingChatbot: React.FC<FloatingChatbotProps> = ({
 
     // Some browsers populate their voice list asynchronously.
     const synth = window.speechSynthesis;
-    if (lang !== 'en' && synth && !synth.getVoices().length) {
+    if (lang !== 'en' && !preferServer && synth && !synth.getVoices().length) {
       await new Promise<void>(resolve => {
         const done = () => {
           clearTimeout(timer);
@@ -176,6 +198,7 @@ export const FloatingChatbot: React.FC<FloatingChatbotProps> = ({
     if (voice && (lang === 'en' || !preferServer) && window.SpeechSynthesisUtterance) {
       const speech = new SpeechSynthesisUtterance(spoken.replace(/[*#_`~]/g, ''));
       speech.rate = rate;
+      speech.volume = 1;
       speech.voice = voice;
       speech.lang = voice.lang;
       speech.onend = () => finish();
@@ -341,7 +364,16 @@ export const FloatingChatbot: React.FC<FloatingChatbotProps> = ({
     }
   };
 
+  useEffect(() => {
+    window.speechSynthesis?.getVoices();
+    stopSpeaking();
+    setMessages(previous => previous.map(msg => msg.id.startsWith('welcome-')
+      ? { ...msg, text: WELCOME_MESSAGES[language], language }
+      : msg));
+  }, [language]);
+
   const clearChat = () => {
+    replay.current = null;
     stopSpeaking();
     setVoiceError('');
     setMessages([
@@ -406,12 +438,14 @@ export const FloatingChatbot: React.FC<FloatingChatbotProps> = ({
                     title="Voice speed"
                     value={voiceRate}
                     onChange={event => {
-                      stopSpeaking();
-                      setVoiceRate(Number(event.target.value));
+                      const nextRate = Number(event.target.value);
+                      setVoiceRate(nextRate);
+                      if (activeAudioRef.current) activeAudioRef.current.playbackRate = nextRate;
+                      else stopSpeaking();
                     }}
                     className="rounded-md bg-emerald-800 px-1 py-1 text-xs text-white"
                   >
-                    {[0.75, 0.9, 1].map(speed => <option key={speed} value={speed}>{speed}×</option>)}
+                    {[0.9, 1, 1.15, 1.25].map(speed => <option key={speed} value={speed}>{speed}×</option>)}
                   </select>
                 )}
                 <button

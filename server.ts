@@ -466,36 +466,72 @@ app.post("/api/voice/transcribe", async (req, res) => {
   }
 });
 
-// A quota failure should not stall every subsequent playback.
-let speechRetryAt = 0;
+// Track availability separately so one unavailable voice model doesn't disable both.
+const speechRetryAt = new Map<string, number>();
 async function naturalSpeech(text: string, voice: string) {
-  if (!aiClient || Date.now() < speechRetryAt) return;
-  try {
-    const response = await aiClient.models.generateContent({
-      model: process.env.GEMINI_TTS_MODEL?.trim() || "gemini-3.8-flash-tts",
-      contents: [{ role: "user", parts: [{
-        text,
-        speechMetadata: {
-          style: `Read exactly as written in native ${LANGUAGE_NAMES[voice]}. Use clear everyday Indian pronunciation, a calm pace and distinct sentence pauses.`
+  if (!aiClient) return;
+  const models = new Set([process.env.GEMINI_TTS_MODEL?.trim() || "gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"]);
+  const deadline = AbortSignal.timeout(5000);
+  for (const model of models) {
+    if (deadline.aborted || Date.now() < (speechRetryAt.get(model) ?? 0)) continue;
+    try {
+      const response = await aiClient.models.generateContent({
+        model,
+        contents: [{ role: "user", parts: [{
+          text,
+          speechMetadata: {
+            style: `Read exactly as written in native ${LANGUAGE_NAMES[voice]}. Use clear everyday Indian pronunciation, a conversational pace, clear consonants and brief sentence pauses.`
+          }
+        }] }],
+        config: {
+          abortSignal: deadline,
+          responseModalities: ["AUDIO"],
+          speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Kore" } } }
         }
-      }] }],
-      config: {
-        abortSignal: AbortSignal.timeout(6500),
-        responseModalities: ["AUDIO"],
-        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Kore" } } }
+      });
+      const data = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+      if (data) {
+        const header = Buffer.from(data.slice(0, 16), "base64");
+        if (header.toString("ascii", 0, 4) === "RIFF" && header.toString("ascii", 8, 12) === "WAVE") return data;
       }
-    });
-    const data = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-    if (data) {
-      const header = Buffer.from(data.slice(0, 16), "base64");
-      if (header.toString("ascii", 0, 4) === "RIFF" && header.toString("ascii", 8, 12) === "WAVE") return data;
+    } catch (err) {
+      const status = statusOf(err);
+      const cooldown = status === 429 ? 60_000 : [401, 403, 404].includes(status) ? 300_000 : 15_000;
+      speechRetryAt.set(model, Date.now() + cooldown);
+      console.warn("Voice model unavailable", { voice, model, status });
+      if (status === 401 || status === 403) break;
     }
-  } catch (err) {
-    const status = statusOf(err);
-    if (status === 429) speechRetryAt = Date.now() + 60_000;
-    if ([401, 403, 404].includes(status)) speechRetryAt = Date.now() + 300_000;
-    console.warn("Using backup speech", { voice, status });
   }
+}
+
+// Raise quiet 16-bit PCM speech toward -15 dB RMS, with a soft knee on loud peaks.
+// Walk chunks because generated WAVs can include metadata before the samples.
+function levelSpeech(wav: Buffer) {
+  let pcm = false;
+  for (let pos = 12; pos + 8 <= wav.length;) {
+    const tag = wav.toString("ascii", pos, pos + 4);
+    const size = wav.readUInt32LE(pos + 4);
+    pos += 8;
+    if (pos + size > wav.length) break;
+    if (tag === "fmt " && size >= 16) {
+      pcm = wav.readUInt16LE(pos) === 1 && wav.readUInt16LE(pos + 14) === 16;
+    }
+    if (tag === "data" && pcm && size >= 2 && size % 2 === 0) {
+      const samples = new Int16Array(wav.buffer, wav.byteOffset + pos, size / 2);
+      let energy = 0;
+      for (const x of samples) energy += x * x;
+      const gain = Math.min(3, 5800 / Math.sqrt(energy / samples.length));
+      if (gain <= 1) break;
+      for (let i = 0; i < samples.length; i++) {
+        const x = samples[i] * gain;
+        samples[i] = Math.abs(x) <= 24000 ? x
+          : Math.sign(x) * (24000 + 7600 * Math.tanh((Math.abs(x) - 24000) / 7600));
+      }
+      break;
+    }
+    pos += size + (size % 2);
+  }
+  return wav;
 }
 
 // Voice AI: Text-to-Speech
@@ -511,19 +547,27 @@ app.post("/api/voice/tts", async (req, res) => {
   const voice = typeof language === "string" && Object.hasOwn(LANGUAGE_NAMES, language)
     ? language : "en";
 
+  const sendAudio = (bytes: Buffer, source: string) => {
+    const wav = voice === "en" ? bytes : levelSpeech(bytes);
+    res.set("Cache-Control", "private, no-store");
+    if (req.get("Accept") === "audio/wav") {
+      return res.set("X-Voice-Source", source).type("audio/wav").send(wav);
+    }
+    return res.json({ audioBase64: wav.toString("base64"), mimeType: "audio/wav", source });
+  };
+
   try {
     if (voice !== "en") {
       const audioBase64 = await naturalSpeech(cleanText, voice);
-      if (audioBase64) return res.json({ audioBase64, mimeType: "audio/wav", source: "natural" });
+      if (audioBase64) return sendAudio(Buffer.from(audioBase64, "base64"), "natural");
     }
     const { engine, encodeWav } = await (speech ??= loadSpeech());
     // The engine shares voice state. Keep voice selection and synthesis synchronous.
     const { samples, sampleRate } = engine.synthesize(cleanText, {
-      voice, rate: voice === "en" ? 155 : 140, ssml: false, phonemes: false, endPause: true
+      voice, rate: 155, ssml: false, phonemes: false, endPause: true
     });
     if (!samples.length) return res.status(422).json({ error: "No speakable text." });
-    const audioBase64 = Buffer.from(encodeWav(samples, sampleRate)).toString("base64");
-    return res.json({ audioBase64, mimeType: "audio/wav", source: "basic" });
+    return sendAudio(Buffer.from(encodeWav(samples, sampleRate)), "basic");
   } catch {
     speech = undefined;
     console.error("Speech synthesis failed", { voice });
