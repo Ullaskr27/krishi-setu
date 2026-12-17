@@ -59,6 +59,7 @@ export const FloatingChatbot: React.FC<FloatingChatbotProps> = ({
   const [isTyping, setIsTyping] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
+  const [preferServer, setPreferServer] = useState(false);
   const [voiceRate, setVoiceRate] = useState(0.9);
   const [autoSpeak, setAutoSpeak] = useState(true);
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
@@ -139,7 +140,8 @@ export const FloatingChatbot: React.FC<FloatingChatbotProps> = ({
         audio.preservesPitch = true;
         audio.playbackRate = rate;
         activeAudioRef.current = audio;
-        audio.onended = () => finish();
+        const basic = lang !== 'en' && data.source === 'basic';
+        audio.onended = () => finish(basic ? 'Basic voice used. For a clearer voice, try the speaker again in a minute.' : '');
         audio.onerror = () => finish('Audio playback failed on this device.');
         await audio.play();
       } catch (err) {
@@ -171,7 +173,7 @@ export const FloatingChatbot: React.FC<FloatingChatbotProps> = ({
       (lang !== 'en' && /natural|neural|premium|enhanced/i.test(v.name) ? 4 : 0) +
       (lang !== 'en' && !v.localService ? 2 : 0);
     const voice = voices.sort((a, b) => score(b) - score(a))[0];
-    if (voice && window.SpeechSynthesisUtterance) {
+    if (voice && (lang === 'en' || !preferServer) && window.SpeechSynthesisUtterance) {
       const speech = new SpeechSynthesisUtterance(spoken.replace(/[*#_`~]/g, ''));
       speech.rate = rate;
       speech.voice = voice;
@@ -378,9 +380,22 @@ export const FloatingChatbot: React.FC<FloatingChatbotProps> = ({
                 </div>
                 <div className="min-w-0">
                   <h3 className="font-bold text-sm leading-tight truncate">{t.chatTitle}</h3>
-                  <p className="text-[11px] text-emerald-300 truncate">
-                    Voice & Text in 6 Languages
-                  </p>
+                  {language === 'en' ? (
+                    <p className="text-[11px] text-emerald-300 truncate">Voice & Text in 6 Languages</p>
+                  ) : (
+                    <select
+                      aria-label="Voice source"
+                      className="rounded bg-emerald-900 text-[11px] text-emerald-100"
+                      value={preferServer ? 'server' : 'auto'}
+                      onChange={event => {
+                        stopSpeaking();
+                        setPreferServer(event.target.value === 'server');
+                      }}
+                    >
+                      <option value="auto">Auto voice</option>
+                      <option value="server">Server voice</option>
+                    </select>
+                  )}
                 </div>
               </div>
 

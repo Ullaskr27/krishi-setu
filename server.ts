@@ -448,14 +448,16 @@ app.post("/api/voice/transcribe", async (req, res) => {
             }
           },
           {
-            text: `Transcribe this spoken agricultural question accurately. The speaker is likely speaking in ${targetLang}. Output only the transcribed text in the native script of ${targetLang} (or English if spoken in English), with no extra commentary.`
+            text: language !== "en"
+              ? `Transcribe the audio verbatim in its original language and script. The selected language is ${targetLang}. Keep every word and quantity. Do not turn statements into questions, infer missing words, translate or answer. If speech is unclear or absent, output only [unclear].`
+              : `Transcribe this spoken agricultural question accurately. The speaker is likely speaking in ${targetLang}. Output only the transcribed text in the native script of ${targetLang} (or English if spoken in English), with no extra commentary.`
           }
         ]
       }
     });
 
     const transcript = (response.text || "").trim();
-    if (!transcript) {
+    if (!transcript || transcript.includes("[unclear]")) {
       return res.status(422).json({ error: "Could not hear clear speech. Please try speaking again." });
     }
     return res.json({ transcript });
@@ -490,7 +492,8 @@ async function naturalSpeech(text: string, voice: string) {
     }
   } catch (err) {
     const status = statusOf(err);
-    if ([401, 403, 404, 429].includes(status)) speechRetryAt = Date.now() + 300_000;
+    if (status === 429) speechRetryAt = Date.now() + 60_000;
+    if ([401, 403, 404].includes(status)) speechRetryAt = Date.now() + 300_000;
     console.warn("Using backup speech", { voice, status });
   }
 }
