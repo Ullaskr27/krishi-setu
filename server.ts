@@ -16,10 +16,11 @@ const apiKey = [process.env.GEMINI_API_KEY, process.env.GOOGLE_API_KEY]
   .find(value => value && !/^your_gemini_api_key/i.test(value));
 const aiClient = apiKey ? new GoogleGenAI({
   apiKey,
-  httpOptions: { apiVersion: "v1beta", timeout: 45000 }
+  httpOptions: { apiVersion: "v1beta", timeout: 30000, retryOptions: { attempts: 1 } }
 }) : null;
 
-const chatModel = process.env.GEMINI_MODEL?.trim() || "gemini-4-hydrogen";
+const flashModel = "gemini-3.8-flash";
+const chatModel = process.env.GEMINI_MODEL?.trim() || flashModel;
 const audioModel = process.env.GEMINI_AUDIO_MODEL?.trim() || chatModel;
 const ttsModel = process.env.GEMINI_TTS_MODEL?.trim() || "gemini-3.8-flash-lite-tts";
 
@@ -33,15 +34,24 @@ async function generate(request: Parameters<GoogleGenAI["models"]["generateConte
   try {
     return await aiClient.models.generateContent(request);
   } catch (err) {
-    const fallback = "gemini-3.8-flash";
-    if (statusOf(err) !== 404 || request.model === fallback) throw err;
+    const status = statusOf(err);
+    if (status !== 404 && status !== 503) throw err;
+
+    const fallback = request.model === flashModel ? "gemini-4-hydrogen" : flashModel;
+    console.warn("Gemini switching models", { model: request.model, status, fallback });
+    if (status === 503) {
+      await new Promise(resolve => setTimeout(resolve, 500 + Math.random() * 500));
+    }
     return aiClient.models.generateContent({ ...request, model: fallback });
   }
 }
 
 function assistantError(res: express.Response, err: unknown, model: string) {
   const status = statusOf(err);
-  console.error("Gemini request failed", { model, status });
+  console.error("Gemini request failed", { primaryModel: model, status });
+  if (status === 503) {
+    return res.status(503).json({ error: "Gemini is temporarily unavailable. Please try again in a minute." });
+  }
   if (status === 429) return res.status(429).json({ error: "Gemini quota exceeded. Please try again later." });
   if (status === 401 || status === 403 || (err instanceof Error && /API_KEY_INVALID|API key not valid/i.test(err.message))) {
     return res.status(503).json({ error: "Gemini denied access. Check the server API key and model permissions." });
