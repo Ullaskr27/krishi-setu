@@ -11,17 +11,43 @@ const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json({ limit: "15mb" }));
 
-// Initialize Gemini Client
-let aiClient: GoogleGenAI | null = null;
-if (process.env.GEMINI_API_KEY) {
-  aiClient = new GoogleGenAI({
-    apiKey: process.env.GEMINI_API_KEY,
-    httpOptions: {
-      headers: {
-        "User-Agent": "aistudio-build"
-      }
-    }
-  });
+const apiKey = [process.env.GEMINI_API_KEY, process.env.GOOGLE_API_KEY]
+  .map(value => value?.trim())
+  .find(value => value && !/^your_gemini_api_key/i.test(value));
+const aiClient = apiKey ? new GoogleGenAI({
+  apiKey,
+  httpOptions: { apiVersion: "v1beta", timeout: 45000 }
+}) : null;
+
+const chatModel = process.env.GEMINI_MODEL?.trim() || "gemini-4-hydrogen";
+const audioModel = process.env.GEMINI_AUDIO_MODEL?.trim() || chatModel;
+const ttsModel = process.env.GEMINI_TTS_MODEL?.trim() || "gemini-3.8-flash-lite-tts";
+
+function statusOf(err: unknown) {
+  return Number((err as { status?: number } | null)?.status) || 0;
+}
+
+// Retry only unavailable models. Never repeat quota or authentication failures.
+async function generate(request: Parameters<GoogleGenAI["models"]["generateContent"]>[0]) {
+  if (!aiClient) throw new Error("Missing Gemini key");
+  try {
+    return await aiClient.models.generateContent(request);
+  } catch (err) {
+    const fallback = "gemini-3.8-flash";
+    if (statusOf(err) !== 404 || request.model === fallback) throw err;
+    return aiClient.models.generateContent({ ...request, model: fallback });
+  }
+}
+
+function assistantError(res: express.Response, err: unknown, model: string) {
+  const status = statusOf(err);
+  console.error("Gemini request failed", { model, status });
+  if (status === 429) return res.status(429).json({ error: "Gemini quota exceeded. Please try again later." });
+  if (status === 401 || status === 403 || (err instanceof Error && /API_KEY_INVALID|API key not valid/i.test(err.message))) {
+    return res.status(503).json({ error: "Gemini denied access. Check the server API key and model permissions." });
+  }
+  if (status === 404) return res.status(503).json({ error: "Gemini model unavailable. Check the server model settings." });
+  return res.status(502).json({ error: "Gemini could not complete the request. Please try again." });
 }
 
 const LANGUAGE_NAMES: Record<string, string> = {
@@ -323,14 +349,17 @@ app.get("/api/market-prices", (_req, res) => {
   ]);
 });
 
-// AI Farmer Assistant Chatbot API (Gemini 4 Hydrogen across all 6 languages)
+// AI Farmer Assistant Chatbot API
 app.post("/api/chatbot", async (req, res) => {
-  const { message = "", language = "en" } = req.body;
+  const { message, language = "en" } = req.body ?? {};
+  if (typeof message !== "string" || !message.trim()) {
+    return res.status(400).json({ error: "Enter a farming question." });
+  }
   const targetLang = LANGUAGE_NAMES[language] || "English";
 
   if (!aiClient) {
     return res.status(503).json({
-      error: "Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets."
+      error: "Gemini API key is not configured on the server. Set GEMINI_API_KEY and restart the server."
     });
   }
 
@@ -339,8 +368,8 @@ app.post("/api/chatbot", async (req, res) => {
 Provide concise, practical, clear farming guidance regarding crops, soil NPK health, drip irrigation, pest & disease control, fertilizers, and APMC markets.
 CRITICAL: You MUST write your entire response strictly in ${targetLang} using its native script (unless English is requested). Keep responses clear and easy to read aloud for voice playback (avoid excessive symbols).`;
 
-    const response = await aiClient.models.generateContent({
-      model: "gemini-4-hydrogen",
+    const response = await generate({
+      model: chatModel,
       contents: message,
       config: {
         systemInstruction
@@ -353,14 +382,11 @@ CRITICAL: You MUST write your entire response strictly in ${targetLang} using it
     }
     return res.json({ reply });
   } catch (err) {
-    console.error("Gemini Chatbot error:", err);
-    return res.status(502).json({
-      error: err instanceof Error ? err.message : "Failed to reach Gemini AI service."
-    });
+    return assistantError(res, err, chatModel);
   }
 });
 
-// Voice AI: Speech-to-Text Transcription (Gemini 3.5 Transcribe)
+// Voice AI: Speech-to-Text Transcription
 app.post("/api/voice/transcribe", async (req, res) => {
   const { audioBase64, mimeType = "audio/webm", language = "en" } = req.body;
 
@@ -377,13 +403,13 @@ app.post("/api/voice/transcribe", async (req, res) => {
   const targetLang = LANGUAGE_NAMES[language] || "English";
 
   try {
-    const response = await aiClient.models.generateContent({
-      model: "gemini-3.5-transcribe",
+    const response = await generate({
+      model: audioModel,
       contents: {
         parts: [
           {
             inlineData: {
-              mimeType,
+              mimeType: String(mimeType).split(";")[0].trim().replace(/^audio\/mp4$/, "audio/m4a"),
               data: audioBase64
             }
           },
@@ -400,14 +426,11 @@ app.post("/api/voice/transcribe", async (req, res) => {
     }
     return res.json({ transcript });
   } catch (err) {
-    console.error("Voice transcription error:", err);
-    return res.status(502).json({
-      error: err instanceof Error ? err.message : "Voice transcription failed."
-    });
+    return assistantError(res, err, audioModel);
   }
 });
 
-// Voice AI: Text-to-Speech (Gemini 3.8 Flash Lite TTS)
+// Voice AI: Text-to-Speech
 app.post("/api/voice/tts", async (req, res) => {
   const { text = "", language = "en" } = req.body;
 
@@ -431,7 +454,7 @@ app.post("/api/voice/tts", async (req, res) => {
 
   try {
     const response = await aiClient.models.generateContent({
-      model: "gemini-3.8-flash-lite-tts",
+      model: ttsModel,
       contents: [
         {
           role: "user",
@@ -462,10 +485,7 @@ app.post("/api/voice/tts", async (req, res) => {
 
     return res.json({ audioBase64, mimeType: "audio/wav" });
   } catch (err) {
-    console.error("Voice TTS error:", err);
-    return res.status(502).json({
-      error: err instanceof Error ? err.message : "Voice synthesis failed."
-    });
+    return assistantError(res, err, ttsModel);
   }
 });
 
