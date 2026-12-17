@@ -22,7 +22,12 @@ const aiClient = apiKey ? new GoogleGenAI({
 const flashModel = "gemini-3.5-flash-lite";
 const chatModel = process.env.GEMINI_MODEL?.trim() || flashModel;
 const audioModel = process.env.GEMINI_AUDIO_MODEL?.trim() || chatModel;
-const ttsModel = process.env.GEMINI_TTS_MODEL?.trim() || "gemini-3.8-flash-lite-tts";
+// Load the speech engine once, only when the browser needs a server voice.
+async function loadSpeech() {
+  const { createEspeak, encodeWav } = await import("@spelling-creator/spellophone");
+  return { engine: await createEspeak(), encodeWav };
+}
+let speech: ReturnType<typeof loadSpeech> | undefined;
 
 function statusOf(err: unknown) {
   return Number((err as { status?: number } | null)?.status) || 0;
@@ -458,60 +463,30 @@ app.post("/api/voice/transcribe", async (req, res) => {
 
 // Voice AI: Text-to-Speech
 app.post("/api/voice/tts", async (req, res) => {
-  const { text = "", language = "en" } = req.body;
-
-  if (!aiClient) {
-    return res.status(503).json({
-      error: "Gemini API key is not configured for voice synthesis."
-    });
-  }
-
-  const cleanText = String(text)
+  const { text, language = "en" } = req.body ?? {};
+  const cleanText = typeof text === "string" ? text
     .replace(/[*#_`~]/g, "")
     .replace(/\s+/g, " ")
     .trim()
-    .slice(0, 1200);
+    .slice(0, 1200) : "";
 
-  if (!cleanText) {
-    return res.status(400).json({ error: "Missing text to speak." });
-  }
-
-  const targetLang = LANGUAGE_NAMES[language] || "English";
+  if (!cleanText) return res.status(400).json({ error: "Missing text to speak." });
+  const voice = typeof language === "string" && Object.hasOwn(LANGUAGE_NAMES, language)
+    ? language : "en";
 
   try {
-    const response = await aiClient.models.generateContent({
-      model: ttsModel,
-      contents: [
-        {
-          role: "user",
-          parts: [
-            {
-              text: cleanText,
-              speechMetadata: {
-                style: `Warm, clear Indian agricultural advisor speaking naturally in ${targetLang}`
-              }
-            }
-          ]
-        }
-      ],
-      config: {
-        responseModalities: ["AUDIO"],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: { voiceName: "Kore" }
-          }
-        }
-      }
+    const { engine, encodeWav } = await (speech ??= loadSpeech());
+    // The engine shares voice state. Keep voice selection and synthesis synchronous.
+    const { samples, sampleRate } = engine.synthesize(cleanText, {
+      voice, rate: 155, ssml: false, phonemes: false, endPause: true
     });
-
-    const audioBase64 = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-    if (!audioBase64) {
-      return res.status(502).json({ error: "No audio returned by TTS model." });
-    }
-
+    if (!samples.length) return res.status(422).json({ error: "No speakable text." });
+    const audioBase64 = Buffer.from(encodeWav(samples, sampleRate)).toString("base64");
     return res.json({ audioBase64, mimeType: "audio/wav" });
-  } catch (err) {
-    return assistantError(res, err, ttsModel);
+  } catch {
+    speech = undefined;
+    console.error("Speech synthesis failed", { voice });
+    return res.status(503).json({ error: "Voice is temporarily unavailable." });
   }
 });
 

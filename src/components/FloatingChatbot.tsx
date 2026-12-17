@@ -115,7 +115,7 @@ export const FloatingChatbot: React.FC<FloatingChatbotProps> = ({
       setVoiceError(error);
     };
 
-    const cloudVoice = async () => {
+    const serverVoice = async () => {
       if (signal.aborted) return;
       try {
         const res = await fetch('/api/voice/tts', {
@@ -135,8 +135,10 @@ export const FloatingChatbot: React.FC<FloatingChatbotProps> = ({
         audio.onended = () => finish();
         audio.onerror = () => finish('Audio playback failed on this device.');
         await audio.play();
-      } catch {
-        finish('Voice unavailable. You can still read the reply above.');
+      } catch (err) {
+        finish(err instanceof Error && err.name === 'NotAllowedError'
+          ? 'Your browser blocked playback. Allow sound for this site and tap the speaker.'
+          : 'Could not play audio. Tap the speaker to try again.');
       }
     };
 
@@ -149,11 +151,15 @@ export const FloatingChatbot: React.FC<FloatingChatbotProps> = ({
       speech.voice = voice;
       speech.lang = voice.lang;
       speech.onend = () => finish();
-      speech.onerror = () => void cloudVoice();
+      speech.onerror = () => void serverVoice();
       signal.addEventListener('abort', () => synth.cancel(), { once: true });
-      synth.speak(speech);
+      try {
+        synth.speak(speech);
+      } catch {
+        await serverVoice();
+      }
     } else {
-      await cloudVoice();
+      await serverVoice();
     }
   };
 
